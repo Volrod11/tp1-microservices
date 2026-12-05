@@ -1,6 +1,6 @@
 # API REST de gestion de tâches
 
-TP du jour 1 du cours de microservices, réalisé en Python avec FastAPI et Pydantic.
+TP des jours 1 et 2 du cours de microservices, réalisé en Python avec FastAPI et Pydantic.
 L'API permet de créer, consulter, remplacer, modifier et supprimer des tâches.
 
 ## Installation et démarrage
@@ -11,8 +11,18 @@ Depuis le dossier du projet :
 
 ```bash
 uv sync --locked
-uv run fastapi dev main.py
+uv run --env-file .env fastapi dev main.py --port 8000
 ```
+
+Dans un autre terminal, démarrer le service de connexion :
+
+```bash
+uv run --env-file .env fastapi dev auth_service.py --port 8001
+```
+
+Le fichier local `.env` contient `JWT_SECRET`, partagé par les deux services, ainsi que
+`SESSION_SECRET`, `ID_CLIENT_OAUTH` et `CODE_SECRET_CLIENT_OAUTH` pour la connexion Google.
+L'URI de retour autorisée chez Google est `http://127.0.0.1:8001/callback`.
 
 Le serveur de développement écoute sur `http://127.0.0.1:8000`.
 Garder ce terminal ouvert et utiliser un autre terminal pour les commandes ci-dessous.
@@ -27,7 +37,8 @@ La commande `uv run apirest` correspond encore au programme d'exemple dans `src/
 
 | Fichier | Rôle |
 |---|---|
-| `main.py` | Routes HTTP, pagination et gestion des erreurs |
+| `main.py` | Routes HTTP, permissions, pagination et gestion des erreurs |
+| `auth_service.py` | Connexion Google et émission du JWT |
 | `models.py` | Modèles Pydantic et enum des statuts |
 | `storage.py` | Dictionnaire de tâches en mémoire et données d'exemple |
 | `pyproject.toml` | Configuration du projet et dépendances |
@@ -57,12 +68,23 @@ Une description fournie doit contenir au moins un caractère ; une chaîne compo
 `PUT /tasks/{task_id}` remplace les deux champs modifiables. `PATCH` ne change que les champs fournis.
 L'identifiant et la date de création sont conservés. Les modifications et suppressions d'une tâche absente renvoient `404`.
 
-## Tester avec curl
+## Permissions et tests avec curl
+
+Chaque tâche a un `owner_id`, défini par le serveur à partir du JWT à la création.
+La liste est filtrée par propriétaire avant la pagination. Les routes individuelles
+refusent l'accès à une tâche d'un autre compte avec `403`.
+
+Ouvrir <http://127.0.0.1:8001/login> et saisir le JWT obtenu dans le champ `token` du callback :
+
+```bash
+read -rsp 'Jeton : ' TOKEN
+echo
+```
 
 ### Créer une tâche
 
 ```bash
-curl -i -X POST -G 'http://127.0.0.1:8000/tasks' \
+curl -H "Authorization: Bearer $TOKEN" -i -X POST -G 'http://127.0.0.1:8000/tasks' \
   --data-urlencode 'description=Réviser HTTP et REST'
 ```
 
@@ -77,15 +99,15 @@ TASK_PATH='/tasks/IDENTIFIANT_RECU'
 
 ```bash
 # Lecture : 200.
-curl -i "http://127.0.0.1:8000${TASK_PATH}"
+curl -H "Authorization: Bearer $TOKEN" -i "http://127.0.0.1:8000${TASK_PATH}"
 
 # Remplacement des deux champs modifiables : 200.
-curl -i -X PUT -G "http://127.0.0.1:8000${TASK_PATH}" \
+curl -H "Authorization: Bearer $TOKEN" -i -X PUT -G "http://127.0.0.1:8000${TASK_PATH}" \
   --data-urlencode 'description=Tester la todolist' \
   --data-urlencode 'status=in_progress'
 
 # Modification du statut seul : 200 ; la description reste inchangée.
-curl -i -X PATCH -G "http://127.0.0.1:8000${TASK_PATH}" \
+curl -H "Authorization: Bearer $TOKEN" -i -X PATCH -G "http://127.0.0.1:8000${TASK_PATH}" \
   --data-urlencode 'status=done'
 ```
 
@@ -93,23 +115,23 @@ curl -i -X PATCH -G "http://127.0.0.1:8000${TASK_PATH}" \
 
 ```bash
 # Suppression : 204, sans corps.
-curl -i -X DELETE "http://127.0.0.1:8000${TASK_PATH}"
+curl -H "Authorization: Bearer $TOKEN" -i -X DELETE "http://127.0.0.1:8000${TASK_PATH}"
 
 # Lecture après suppression : 404.
-curl -i "http://127.0.0.1:8000${TASK_PATH}"
+curl -H "Authorization: Bearer $TOKEN" -i "http://127.0.0.1:8000${TASK_PATH}"
 ```
 
 ## Pagination par curseur
 
 ```bash
-curl -sS 'http://127.0.0.1:8000/tasks?limit=2' | jq
+curl -H "Authorization: Bearer $TOKEN" -sS 'http://127.0.0.1:8000/tasks?limit=2' | jq
 ```
 
 La réponse contient `items` (les tâches de la page) et `next` (le curseur de la page suivante, ou `null` à la fin).
 Si `next` est une chaîne, la copier sans les guillemets JSON dans la commande suivante :
 
 ```bash
-curl -sS -G 'http://127.0.0.1:8000/tasks' \
+curl -H "Authorization: Bearer $TOKEN" -sS -G 'http://127.0.0.1:8000/tasks' \
   --data-urlencode 'limit=2' \
   --data-urlencode 'after=CURSEUR_RECU' | jq
 ```
@@ -136,17 +158,19 @@ Les erreurs HTTP et de validation gérées par l'application utilisent le format
 | Statut | Cas |
 |---|---|
 | 400 | Curseur illisible ou position invalide |
+| 401 | Jeton absent, invalide ou expiré |
+| 403 | Tâche appartenant à un autre utilisateur |
 | 404 | Tâche absente ou URL inconnue |
 | 422 | Paramètre obligatoire absent, type invalide, statut inconnu, description vide ou limite hors bornes |
 
 Exemples de tests :
 
 ```bash
-curl -i 'http://127.0.0.1:8000/tasks?after=invalide!'
-curl -i 'http://127.0.0.1:8000/tasks/inexistant'
-curl -i 'http://127.0.0.1:8000/tasks?limit=0'
-curl -i -X POST 'http://127.0.0.1:8000/tasks?description='
-curl -i -X PATCH 'http://127.0.0.1:8000/tasks/inexistant?status=inconnu'
+curl -H "Authorization: Bearer $TOKEN" -i 'http://127.0.0.1:8000/tasks?after=invalide!'
+curl -H "Authorization: Bearer $TOKEN" -i 'http://127.0.0.1:8000/tasks/inexistant'
+curl -H "Authorization: Bearer $TOKEN" -i 'http://127.0.0.1:8000/tasks?limit=0'
+curl -H "Authorization: Bearer $TOKEN" -i -X POST 'http://127.0.0.1:8000/tasks?description='
+curl -H "Authorization: Bearer $TOKEN" -i -X PATCH 'http://127.0.0.1:8000/tasks/inexistant?status=inconnu'
 ```
 
 Le dernier exemple produit `422` : FastAPI valide le statut avant d'exécuter la recherche de la tâche.
@@ -172,8 +196,8 @@ jq . /tmp/todolist-openapi.json > openapi.json
 
 - Stockage en mémoire : les ajouts, modifications et suppressions sont perdus au redémarrage. Les tâches d'exemple de `storage.py` sont recréées.
 - Une seule instance de serveur : plusieurs processus auraient des dictionnaires indépendants.
-- Pas d'authentification, prévue pour la suite du cours.
+- Les tâches d'exemple appartiennent à des comptes fictifs. Créer une tâche après la connexion Google pour la retrouver dans sa liste.
 - La pagination trie le dictionnaire en mémoire à chaque requête ; elle ne vise pas de gros volumes.
 - Les commandes de test sont manuelles ; elles ne constituent pas une suite de tests automatisés.
 
-Pour réinitialiser les données, arrêter le serveur puis relancer `uv run fastapi dev main.py`.
+Pour réinitialiser les données, arrêter le serveur puis relancer `uv run --env-file .env fastapi dev main.py --port 8000`.

@@ -3,7 +3,7 @@ import binascii
 import json
 from typing import Annotated
 
-from fastapi import FastAPI, Response, HTTPException, Query
+from fastapi import FastAPI, Response, HTTPException, Depends, Query
 import uuid
 import datetime
 from http import HTTPStatus
@@ -13,6 +13,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from models import Problem
 from fastapi.exceptions import RequestValidationError
 
+#Auth
+from fastapi.security import OAuth2PasswordBearer
+from typing import Annotated
+import jwt
+
+
+from auth_config import JWT_AUDIENCE, JWT_ISSUER, JWT_SECRET
 from storage import tasks
 from models import Task, TaskStatus, TaskPage
 
@@ -33,7 +40,19 @@ VALIDATION_ERROR_RESPONSE = {
     },
 }
 
-app = FastAPI(responses={422: VALIDATION_ERROR_RESPONSE})
+UNAUTHORIZED_RESPONSE = {
+    "description": "Jeton absent, invalide ou expiré",
+    "headers": {"WWW-Authenticate": {"schema": {"type": "string"}, "example": "Bearer"}},
+    "content": {"application/problem+json": {"schema": Problem.model_json_schema()}},
+}
+FORBIDDEN_RESPONSE = {
+    "description": "La tâche appartient à un autre utilisateur",
+    "content": {"application/problem+json": {"schema": Problem.model_json_schema()}},
+}
+
+app = FastAPI(responses={401: UNAUTHORIZED_RESPONSE, 422: VALIDATION_ERROR_RESPONSE})
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -99,6 +118,37 @@ def decode_cursor(cursor: str) -> tuple[datetime.datetime, str]:
         raise HTTPException(status_code=400, detail="Curseur invalide") from None
 
 
+def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> str:
+    try:
+        claims = jwt.decode(
+            token,                                              #token en paramètre de la requete API dans AUthorization
+            JWT_SECRET,                                         #jeton de verification
+            algorithms=["HS256"],                               #algo utilisé
+            issuer=JWT_ISSUER,                                  #verifie que iss correspond à l'emetteur attendu
+            audience=JWT_AUDIENCE,                              #verifie que aud designe bien l'api
+            options={"require": ["sub", "iss", "aud", "exp"]},  #champs obligatoires
+        )
+
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=401,
+            detail="Jeton invalide ou expiré",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+
+    return claims["sub"]
+
+
+def get_owned_task(task_id: str, user_id: str) -> Task:
+    task = tasks.get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Tache introuvable")
+    if task.owner_id != user_id:
+        raise HTTPException(status_code=403, detail="Cette tâche appartient à un autre utilisateur.")
+    return task
+
+
+
 @app.get(
     "/tasks",
     response_model=TaskPage,
@@ -120,11 +170,12 @@ def decode_cursor(cursor: str) -> tuple[datetime.datetime, str]:
     },
 )
 def read_root(
+    user_id: Annotated[str, Depends(get_current_user)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     after: str | None = None,
 ):
     ordered_tasks = sorted(
-        tasks.values(),
+        (task for task in tasks.values() if task.owner_id == user_id),
         key=lambda task: (
             datetime.datetime.fromisoformat(task.created_at),
             task.id,
@@ -153,6 +204,7 @@ def read_root(
         "/tasks/{task_id}",
         response_model=Task,
         responses={
+            403: FORBIDDEN_RESPONSE,
             404: {
                 "description": "Tâche introuvable",
                 "content": {
@@ -168,10 +220,11 @@ def read_root(
                 }
             }
         })
-def read_task(task_id: str):
-    if task_id not in tasks:
-        raise HTTPException(status_code=404, detail="Tache introuvable")
-    return tasks[task_id]
+def read_task(
+    user_id: Annotated[str, Depends(get_current_user)],
+    task_id: str
+):
+    return get_owned_task(task_id, user_id)
 
 @app.post(
     "/tasks",
@@ -190,10 +243,13 @@ def read_task(task_id: str):
         }
     },
 )
-def create_task(description: Annotated[str, Query(min_length=1)]):
+def create_task(
+    user_id: Annotated[str, Depends(get_current_user)],
+    description: Annotated[str, Query(min_length=1)]
+):
     id = str(uuid.uuid4())
     created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    task = Task(id = id, description = description, created_at = created_at)
+    task = Task(id=id, description=description, created_at=created_at, owner_id=user_id)
     tasks[id] = task
     return Response(status_code=201, headers={"Location": f"/tasks/{id}"})
 
@@ -202,6 +258,7 @@ def create_task(description: Annotated[str, Query(min_length=1)]):
         "/tasks/{task_id}",
         response_model=Task,
         responses={
+                    403: FORBIDDEN_RESPONSE,
                     404: {
                         "description": "Tâche introuvable",
                         "content": {
@@ -217,11 +274,13 @@ def create_task(description: Annotated[str, Query(min_length=1)]):
                         }
                     }
                 })
-def update_taks(task_id: str, status: TaskStatus, description: Annotated[str, Query(min_length=1)]):
-    if task_id not in tasks:
-        raise HTTPException(status_code=404, detail="Tache introuvable")
-
-    task = tasks[task_id]
+def update_taks(
+    user_id: Annotated[str, Depends(get_current_user)],
+    task_id: str,
+    status: TaskStatus,
+    description: Annotated[str, Query(min_length=1)]
+):
+    task = get_owned_task(task_id, user_id)
     task.status = status
     task.description = description
     return task
@@ -231,6 +290,7 @@ def update_taks(task_id: str, status: TaskStatus, description: Annotated[str, Qu
         "/tasks/{task_id}/status",
         response_model=Task,
         responses={
+                    403: FORBIDDEN_RESPONSE,
                     404: {
                         "description": "Tâche introuvable",
                         "content": {
@@ -246,10 +306,12 @@ def update_taks(task_id: str, status: TaskStatus, description: Annotated[str, Qu
                         }
                     }
                 })
-def update_task_status(task_id: str, status: TaskStatus):
-    if task_id not in tasks:
-        raise HTTPException(status_code=404, detail="Tache introuvable")
-    task = tasks[task_id]
+def update_task_status(
+    user_id: Annotated[str, Depends(get_current_user)],
+    task_id: str,
+    status: TaskStatus
+):
+    task = get_owned_task(task_id, user_id)
     task.status = status
     return task
 
@@ -259,6 +321,7 @@ def update_task_status(task_id: str, status: TaskStatus):
         "/tasks/{task_id}",
         response_model=Task,
         responses={
+                    403: FORBIDDEN_RESPONSE,
                     404: {
                         "description": "Tâche introuvable",
                         "content": {
@@ -275,14 +338,12 @@ def update_task_status(task_id: str, status: TaskStatus):
                     }
                 })
 def patch_task(
+    user_id: Annotated[str, Depends(get_current_user)],
     task_id: str,
     status: TaskStatus | None = None,
     description: Annotated[str | None, Query(min_length=1)] = None,
 ):
-    if task_id not in tasks:
-        raise HTTPException(status_code=404, detail="Tache introuvable")
-
-    task = tasks[task_id]
+    task = get_owned_task(task_id, user_id)
 
     if status is not None:
         task.status = status
@@ -297,6 +358,7 @@ def patch_task(
         "/tasks/{task_id}",
         status_code=204,
         responses={
+                    403: FORBIDDEN_RESPONSE,
                     404: {
                         "description": "Tâche introuvable",
                         "content": {
@@ -312,10 +374,10 @@ def patch_task(
                         }
                     }
                 })
-def delete_item(task_id: str):
-    if task_id not in tasks:
-        raise HTTPException(status_code=404, detail="Tache introuvable")
-    task = tasks[task_id]
+def delete_item(
+    user_id: Annotated[str, Depends(get_current_user)],
+    task_id: str
+):
+    get_owned_task(task_id, user_id)
     del tasks[task_id]
     return Response(status_code=204)
-
