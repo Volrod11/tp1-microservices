@@ -8,7 +8,7 @@ import uuid
 import datetime
 from http import HTTPStatus
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from models import Problem
 from fastapi.exceptions import RequestValidationError
@@ -18,10 +18,14 @@ from fastapi.security import OAuth2PasswordBearer
 from typing import Annotated
 import jwt
 
+#Direct via SSE
+import asyncio
+
 
 from auth_config import JWT_AUDIENCE, JWT_ISSUER, JWT_SECRET
 from storage import tasks
 from models import Task, TaskStatus, TaskPage
+from events import stream_events, publish
 
 # Documentation commune aux erreurs de validation de toutes les routes.
 VALIDATION_ERROR_RESPONSE = {
@@ -149,6 +153,35 @@ def get_owned_task(task_id: str, user_id: str) -> Task:
 
 
 
+
+
+
+"""-------------------------------------------------------------------------------------------------------------------------------------
+-----------------------------------------------------------API de Gestion de Tâches-----------------------------------------------------
+-------------------------------------------------------------------------------------------------------------------------------------"""
+@app.get(
+    "/tasks/events",
+    summary="Écouter les événements de ses tâches",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "Flux SSE des tâches du compte authentifié.",
+            "content": {
+                "text/event-stream": {
+                    "schema": {"type": "string"},
+                    "example": 'data: {"type":"task.created","data":{"id":"9867cc8d-029f-47ec-bf08-463ba4cf2cf1"}}\n\n',
+                }
+            },
+        },
+    },
+)
+async def task_events(user_id: Annotated[str, Depends(get_current_user)]):
+    return StreamingResponse(
+        stream_events(user_id),
+        media_type="text/event-stream"
+    )
+
+
 @app.get(
     "/tasks",
     response_model=TaskPage,
@@ -243,15 +276,22 @@ def read_task(
         }
     },
 )
-def create_task(
+async def create_task(
     user_id: Annotated[str, Depends(get_current_user)],
     description: Annotated[str, Query(min_length=1)]
 ):
-    id = str(uuid.uuid4())
+    task_id = str(uuid.uuid4())
     created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    task = Task(id=id, description=description, created_at=created_at, owner_id=user_id)
-    tasks[id] = task
-    return Response(status_code=201, headers={"Location": f"/tasks/{id}"})
+    task = Task(id=task_id, description=description, created_at=created_at, owner_id=user_id)
+    tasks[task_id] = task
+
+    await publish(
+        user_id,
+        "task.created",
+        {"id": task_id}
+    )
+
+    return Response(status_code=201, headers={"Location": f"/tasks/{task_id}"})
 
 
 @app.put(
@@ -274,7 +314,7 @@ def create_task(
                         }
                     }
                 })
-def update_taks(
+async def update_taks(
     user_id: Annotated[str, Depends(get_current_user)],
     task_id: str,
     status: TaskStatus,
@@ -283,6 +323,13 @@ def update_taks(
     task = get_owned_task(task_id, user_id)
     task.status = status
     task.description = description
+
+    await publish(
+        user_id,
+        "task.updated",
+        {"id": task_id}
+    )
+
     return task
 
 
@@ -306,13 +353,20 @@ def update_taks(
                         }
                     }
                 })
-def update_task_status(
+async def update_task_status(
     user_id: Annotated[str, Depends(get_current_user)],
     task_id: str,
     status: TaskStatus
 ):
     task = get_owned_task(task_id, user_id)
     task.status = status
+
+    await publish(
+        user_id,
+        "task.updated",
+        {"id": task_id}
+    )
+
     return task
 
 
@@ -337,7 +391,7 @@ def update_task_status(
                         }
                     }
                 })
-def patch_task(
+async def patch_task(
     user_id: Annotated[str, Depends(get_current_user)],
     task_id: str,
     status: TaskStatus | None = None,
@@ -350,6 +404,12 @@ def patch_task(
 
     if description is not None:
         task.description = description    
+
+    await publish(
+        user_id,
+        "task.updated",
+        {"id": task_id}
+    )
     
     return task
 
@@ -374,10 +434,17 @@ def patch_task(
                         }
                     }
                 })
-def delete_item(
+async def delete_item(
     user_id: Annotated[str, Depends(get_current_user)],
     task_id: str
 ):
     get_owned_task(task_id, user_id)
     del tasks[task_id]
+
+    await publish(
+        user_id,
+        "task.deleted",
+        {"id": task_id}
+    )
+
     return Response(status_code=204)

@@ -40,6 +40,7 @@ La commande `uv run apirest` correspond encore au programme d'exemple dans `src/
 | `main.py` | Routes HTTP, permissions, pagination et gestion des erreurs |
 | `auth_service.py` | Connexion Google et émission du JWT |
 | `models.py` | Modèles Pydantic et enum des statuts |
+| `events.py` | Files d'attente et diffusion SSE par utilisateur |
 | `storage.py` | Dictionnaire de tâches en mémoire et données d'exemple |
 | `pyproject.toml` | Configuration du projet et dépendances |
 | `uv.lock` | Versions verrouillées des dépendances |
@@ -58,6 +59,7 @@ Une description fournie doit contenir au moins un caractère ; une chaîne compo
 | Méthode | Route | Paramètres de requête | Succès |
 |---|---|---|---|
 | GET | `/tasks` | `limit` (1 à 100, défaut 20), `after` facultatif | 200, page de tâches |
+| GET | `/tasks/events` | Aucun | 200, flux SSE des tâches du compte connecté |
 | GET | `/tasks/{task_id}` | Aucun | 200, tâche |
 | POST | `/tasks` | `description` obligatoire | 201, corps vide et en-tête `Location` |
 | PUT | `/tasks/{task_id}` | `description` et `status` obligatoires | 200, tâche modifiée |
@@ -120,6 +122,46 @@ curl -H "Authorization: Bearer $TOKEN" -i -X DELETE "http://127.0.0.1:8000${TASK
 # Lecture après suppression : 404.
 curl -H "Authorization: Bearer $TOKEN" -i "http://127.0.0.1:8000${TASK_PATH}"
 ```
+
+## Événements SSE
+
+`GET /tasks/events` ouvre un flux HTTP de type `text/event-stream`. Présenter le JWT
+dans l'en-tête `Authorization: Bearer …`. Le serveur valide le jeton à l'ouverture
+du flux et renvoie `401` si le jeton est absent ou invalide. Chaque connexion reçoit
+uniquement les événements des tâches de l'utilisateur connecté. Le flux attend
+les nouveaux événements dès l'abonnement. Les événements passés ne sont pas rejoués.
+
+Chaque message contient une ligne `data:` avec un objet JSON suivie d'une ligne vide.
+
+```text
+data: {"type":"task.created","data":{"id":"9867cc8d-029f-47ec-bf08-463ba4cf2cf1"}}
+
+```
+
+| Valeur de `type` | Opération | Contenu de `data` |
+|---|---|---|
+| `task.created` | Création avec `POST /tasks` | `id` de la tâche créée |
+| `task.updated` | Mise à jour avec `PUT` ou `PATCH`, y compris `PUT /tasks/{task_id}/status` | `id` de la tâche ciblée |
+| `task.deleted` | Suppression avec `DELETE /tasks/{task_id}` | `id` de la tâche supprimée |
+
+Pour tester, ouvrir le flux dans un premier terminal avec le JWT dans `TOKEN`.
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/tasks/events
+```
+
+Le terminal attend le premier événement. Dans un deuxième terminal, renseigner
+`TOKEN` avec un jeton du même compte, puis créer une tâche.
+
+```bash
+curl -i -X POST -H "Authorization: Bearer $TOKEN" \
+  'http://127.0.0.1:8000/tasks?description=Test%20SSE'
+```
+
+Le premier terminal affiche `task.created` avec l'identifiant indiqué dans
+`Location`. Pour vérifier l'isolation, ouvrir aussi un flux avec le jeton d'un autre
+compte. Seul le compte propriétaire reçoit les événements. Fermer un flux avec
+`Ctrl+C`.
 
 ## Pagination par curseur
 
