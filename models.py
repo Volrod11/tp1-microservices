@@ -11,6 +11,7 @@ class TaskStatus(str, Enum):
 
 class Task(BaseModel):
     id: str                 #UUID
+    owner_id: str
     description: str
     status: TaskStatus = TaskStatus.TODO
     created_at: str         #time ISO 8601 

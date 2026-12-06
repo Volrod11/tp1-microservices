@@ -8,3 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+.env
+
+# Registre local du service d'authentification
+/auth_users.sqlite3*
